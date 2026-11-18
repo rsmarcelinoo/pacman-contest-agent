@@ -80,7 +80,8 @@ def main():
     wins = sum(r['result'] == 'win' for r in results)
     ties = sum(r['result'] == 'tie' for r in results)
     losses = sum(r['result'] == 'loss' for r in results)
-    print(f"\n{wins}W {ties}T {losses}L of {n}  win rate {wins / n:.0%}  "
+    avg_margin = sum(r['margin'] for r in results) / n
+    print(f"\n{wins}W {ties}T {losses}L of {n}  win rate {wins / n:.0%}  avg margin {avg_margin:+.1f}  "
           f"warnings {sum(r['warnings'] for r in results)}  crashes {sum(r['crashed'] for r in results)}")
 
 
