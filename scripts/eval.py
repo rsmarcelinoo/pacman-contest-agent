@@ -14,17 +14,25 @@ import random
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTEST = os.path.join(ROOT, 'pacman-contest', 'src', 'contest')
 
 
-def play(team, opponent, seed, we_are_red):
+def play(team, opponent, seed, we_are_red, timeout=900):
+    """One game. `-c` makes capture.py enforce the contest time limits (1 s warning,
+    3 s forfeit) and turn agent exceptions into a lost game, like the real tournament."""
     red, blue = (team, opponent) if we_are_red else (opponent, team)
-    cmd = [sys.executable, 'capture.py', '-r', red, '-b', blue, '-q', '-l', f'RANDOM{seed}']
-    out = subprocess.run(cmd, cwd=CONTEST, capture_output=True, text=True)
-    text = out.stdout + out.stderr
+    cmd = [sys.executable, 'capture.py', '-r', red, '-b', blue, '-q', '-c', '-l', f'RANDOM{seed}']
+    t0 = time.time()
+    try:
+        out = subprocess.run(cmd, cwd=CONTEST, capture_output=True, text=True, timeout=timeout)
+        text = out.stdout + out.stderr
+    except subprocess.TimeoutExpired:
+        text = 'ERROR: game exceeded wall-clock timeout'
+    seconds = time.time() - t0
 
     m = re.search(r'The (Red|Blue) team (?:wins by (\d+)|has returned at least)', text)
     if m:
@@ -42,11 +50,21 @@ def play(team, opponent, seed, we_are_red):
         result = 'tie'
     else:
         result = 'win' if winner == our_colour else 'loss'
-    warnings = len(re.findall(r'took too long', text))
-    crashed = 'crashed' in text or 'Traceback' in text
+    # red agents have even indices, blue agents odd ones
+    ours = 0 if we_are_red else 1
+    warn = [0, 0]
+    for i in re.findall(r'Agent (\d+) took too long', text):
+        warn[int(i) % 2] += 1
+    forfeit = [False, False]
+    for i in re.findall(r'Agent (\d+) (?:timed out on a single move|exceeded the maximum)', text):
+        forfeit[int(i) % 2] = True
+    crash = ['Red agent crashed' in text, 'Blue agent crashed' in text]
+    loaded = 'could not be loaded' not in text
     return dict(seed=seed, red=we_are_red, result=result,
                 margin=margin if result == 'win' else -margin,
-                warnings=warnings, crashed=crashed, tail=text[-600:])
+                warnings=warn[ours], crashed=crash[ours] or forfeit[ours] or not loaded,
+                opp_warnings=warn[1 - ours], opp_crashed=crash[1 - ours] or forfeit[1 - ours],
+                seconds=seconds, tail=text[-600:])
 
 
 def main():
@@ -82,7 +100,8 @@ def main():
     losses = sum(r['result'] == 'loss' for r in results)
     avg_margin = sum(r['margin'] for r in results) / n
     print(f"\n{wins}W {ties}T {losses}L of {n}  win rate {wins / n:.0%}  avg margin {avg_margin:+.1f}  "
-          f"warnings {sum(r['warnings'] for r in results)}  crashes {sum(r['crashed'] for r in results)}")
+          f"warnings {sum(r['warnings'] for r in results)}  crashes {sum(r['crashed'] for r in results)}  "
+          f"(opponent: warnings {sum(r['opp_warnings'] for r in results)}, crashes {sum(r['opp_crashed'] for r in results)})")
 
 
 if __name__ == '__main__':

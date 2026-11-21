@@ -1,0 +1,815 @@
+# Our own agent with the original hand-set weights (before tuning): a strong sparring partner.
+# my_team.py
+# ---------------
+# Licensing Information: Please do not distribute or publish solutions to this
+# project. You are free to use and extend these projects for educational
+# purposes. The Pacman AI projects were developed at UC Berkeley, primarily by
+# John DeNero (denero@cs.berkeley.edu) and Dan Klein (klein@cs.berkeley.edu).
+# For more info, see http://inst.eecs.berkeley.edu/~cs188/sp09/pacman.html
+#
+# Team agent: approximate Q-learning agents (Q(s,a) = w . f(s,a)) with
+# role-specific feature sets, map analysis (home border, dead ends) and a
+# per-move time guard. Learning is only active in training games (-x N);
+# in the contest the weights below are frozen.
+
+import itertools
+import json
+import os
+import random
+import time
+from collections import deque
+
+import contest.util as util
+from contest.capture_agents import CaptureAgent
+from contest.game import Directions, Actions
+from contest.util import nearest_point
+
+
+#################
+# Team creation #
+#################
+
+def create_team(first_index, second_index, is_red,
+                first='OffensiveAgent', second='DefensiveAgent', num_training=0):
+    """
+    Agent `first` starts as attacker, `second` as defender.
+    Both agents share ONE weights dict (per role), so whatever either of them
+    learns while playing a role is used by the other when it takes that role.
+    """
+    num_training = int(num_training)
+    weights = {r: util.Counter(w) for r, w in DEFAULT_WEIGHTS.items()}
+    if num_training > 0:
+        load_weights(weights)
+    return [eval(first)(first_index, num_training=num_training, weights=weights),
+            eval(second)(second_index, num_training=num_training, weights=weights)]
+
+
+def load_weights(weights):
+    """Training only: continue from the weights saved by previous training games."""
+    if os.path.exists(WEIGHTS_FILE):
+        with open(WEIGHTS_FILE) as fh:
+            for role, w in json.load(fh).items():
+                weights[role] = util.Counter(w)
+
+
+def save_weights(weights):
+    with open(WEIGHTS_FILE, 'w') as fh:
+        json.dump({r: dict(w) for r, w in weights.items()}, fh, indent=2, sort_keys=True)
+
+
+##############
+# Parameters #
+##############
+
+MOVE_BUDGET = 0.8          # seconds we allow ourselves per move (hard limit is 1s)
+GHOST_DANGER_RADIUS = 5    # an enemy ghost closer than this is a threat
+SAFE_SCARED_MARGIN = 2     # scared ghost is harmless if timer > distance + margin
+RAID_ENABLED = False         # defender raids when idle (tested: loses 11-23 vs no raids)
+RAID_AFTER_QUIET_TURNS = 40  # defender raids after this many team turns without invaders
+RAID_CARRY_LIMIT = 2         # a raiding defender returns home once carrying this much
+
+# Escape search (Pacman chased by a ghost). Tested vs the same agent without it:
+# trigger 6 -> 5W 30L, trigger 3 -> 17W 20L, only when carrying -> 18W 20L. Off.
+ESCAPE_ENABLED = False
+ESCAPE_TRIGGER = 6           # a dangerous ghost this close (maze distance) triggers the search
+ESCAPE_BUDGET = 0.5          # seconds the search may use
+ESCAPE_MAX_DEPTH = 10        # our moves
+ESCAPE_DEATH = 1000.0
+ESCAPE_HOME = 300.0
+ESCAPE_CAPSULE = 250.0
+
+# Learning hyper-parameters (only used when num_training > 0)
+ALPHA = 0.001
+REWARD_SCALE = 10.0          # puts returns on the same scale as the hand-set weights
+TD_CLIP = 100.0              # clip the TD error so one event cannot wreck the weights
+FIXED_FEATURES = {'go_home'}  # rule-like features that are not learned
+GAMMA = 0.9
+EPSILON = 0.1
+# Training scripts point each worker to its own file through PACMAN_WEIGHTS
+WEIGHTS_FILE = os.environ.get(
+    'PACMAN_WEIGHTS', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'weights.json'))
+
+# Hand-set starting weights. Features are normalised to roughly [0, 1] so the
+# magnitudes are comparable. Training refines these; the final values are
+# pasted back here before submission.
+DEFAULT_WEIGHTS = {
+    'offense': {
+        'bias': 0.0,
+        'eats_food': 10.0,
+        'dist_food': -20.0,
+        'return_cost': -4.0,
+        'deposit': 50.0,
+        'ghost_adjacent': -100.0,
+        'ghost_near': -10.0,
+        'trapped': -40.0,
+        'died': -200.0,
+        'dist_capsule': -20.0,
+        'eats_capsule': 30.0,
+        'go_home': -100.0,
+        'stop': -5.0,
+        'reverse': -1.0,
+    },
+    'defense': {
+        'bias': 0.0,
+        'on_defense': 100.0,
+        'num_invaders': -100.0,
+        'invader_dist': -30.0,
+        'kills_invader': 100.0,
+        'patrol_dist': -10.0,
+        'scared_close': -50.0,
+        'stop': -10.0,
+        'reverse': -1.0,
+    },
+}
+
+
+############################
+# Shared team state        #
+############################
+
+# One entry per team colour (True = red), so that local games of our team
+# against a copy of itself don't mix up their information.
+TEAM_STATE = {}
+
+
+class EnemyTracker:
+    """
+    Exact belief over each opponent's position (HMM filtering, like the
+    CS188 ghostbusters project), shared by both of our agents.
+
+    Evidence used every turn:
+      * visible enemies (within 5 of us or our teammate) -> exact position
+      * noisy sonar distance -> P(noisy | true manhattan distance)
+      * enemy not visible -> it is NOT within 5 of either of our agents
+      * enemy `is_pacman` flag (always known) -> which half of the map it is in
+      * food that vanished from our side -> an invader is exactly there
+    """
+
+    def __init__(self, agent, game_state):
+        self.agent = agent
+        self.cells = agent.cells
+        self.neighbours = agent.neighbours
+        self.mid = agent.width // 2
+        self.our_side_is_left = agent.red
+        self.enemies = agent.get_opponents(game_state)
+        self.spawn = {i: game_state.get_initial_agent_position(i) for i in self.enemies}
+        self.beliefs = {i: util.Counter({self.spawn[i]: 1.0}) for i in self.enemies}
+        self.last_seen = {i: None for i in self.enemies}
+        self.last_defended = None
+
+    def on_our_side(self, cell):
+        return (cell[0] < self.mid) == self.our_side_is_left
+
+    # -- prediction: one enemy moved since the last update
+    def elapse(self, i):
+        new = util.Counter()
+        for c, p in self.beliefs[i].items():
+            if p <= 0:
+                continue
+            moves = self.neighbours[c] + [c]
+            share = p / len(moves)
+            for n in moves:
+                new[n] += share
+        self.beliefs[i] = new
+
+    # -- correction with this turn's observation
+    def observe(self, game_state, agent):
+        team_pos = [game_state.get_agent_position(t) for t in agent.get_team(game_state)]
+        my_pos = game_state.get_agent_position(agent.index)
+        noisy = game_state.get_agent_distances()
+
+        # Our food/capsules that vanished since the last update by either of us
+        defended = set(agent.get_food_you_are_defending(game_state).as_list()) | \
+            set(agent.get_capsules_you_are_defending(game_state))
+        eaten = list(self.last_defended - defended) if self.last_defended is not None else []
+        self.last_defended = defended
+
+        for i in self.enemies:
+            st = game_state.get_agent_state(i)
+            pos = st.get_position()
+            if pos is not None:
+                pos = (int(pos[0]), int(pos[1]))
+                self.beliefs[i] = util.Counter({pos: 1.0})
+                self.last_seen[i] = (pos, st.is_pacman)
+                continue
+
+            # Was visible last turn and vanished while far from its border:
+            # it got eaten and is back at spawn.
+            if self.last_seen[i] is not None:
+                last_pos, was_pacman = self.last_seen[i]
+                self.last_seen[i] = None
+                if was_pacman and not st.is_pacman and \
+                        min(agent.dist(last_pos, b) for b in agent.home_border) > 1:
+                    self.beliefs[i] = util.Counter({self.spawn[i]: 1.0})
+                    continue
+
+            new = util.Counter()
+            for c, p in self.beliefs[i].items():
+                if p <= 0:
+                    continue
+                if self.on_our_side(c) != st.is_pacman:
+                    continue
+                if any(util.manhattan_distance(c, t) <= 5 for t in team_pos if t):
+                    continue
+                if noisy is not None:
+                    p *= game_state.get_distance_prob(util.manhattan_distance(c, my_pos), noisy[i])
+                if p > 0:
+                    new[c] = p
+            if new.total_count() == 0:
+                new = self._reinitialise(st.is_pacman, team_pos, my_pos, noisy, i, game_state)
+            new.normalize()
+            self.beliefs[i] = new
+
+        # Food just eaten on our side pins down an invisible invader
+        for f in eaten:
+            cands = [i for i in self.enemies
+                     if game_state.get_agent_state(i).is_pacman
+                     and game_state.get_agent_state(i).get_position() is None]
+            if cands:
+                who = max(cands, key=lambda i: self.beliefs[i][f])
+                self.beliefs[who] = util.Counter({f: 1.0})
+
+    def _reinitialise(self, is_pacman, team_pos, my_pos, noisy, i, game_state):
+        """Belief collapsed (inconsistent evidence): restart from all plausible cells."""
+        new = util.Counter()
+        for c in self.cells:
+            if self.on_our_side(c) != is_pacman:
+                continue
+            if any(util.manhattan_distance(c, t) <= 5 for t in team_pos if t):
+                continue
+            p = 1.0
+            if noisy is not None:
+                p = game_state.get_distance_prob(util.manhattan_distance(c, my_pos), noisy[i])
+            if p > 0:
+                new[c] = p
+        if new.total_count() == 0:
+            new[self.spawn[i]] = 1.0
+        return new
+
+    def most_likely(self, i):
+        return self.beliefs[i].arg_max()
+
+
+##########
+# Agents #
+##########
+
+class QAgent(CaptureAgent):
+    """
+    Base class: approximate Q-learning over hand-designed features.
+    Subclasses define `role` and `get_features`.
+    """
+    role = 'offense'
+
+    def __init__(self, index, time_for_computing=.1, num_training=0, weights=None):
+        super().__init__(index, time_for_computing)
+        self.num_training = num_training
+        self.training = num_training > 0
+        self.weights = weights if weights is not None else \
+            {r: util.Counter(w) for r, w in DEFAULT_WEIGHTS.items()}
+        self.start = None
+        self.last_state = None
+        self.last_action = None
+        self.last_role = None
+
+    # ------------------------------------------------------------------ setup
+
+    def register_initial_state(self, game_state):
+        CaptureAgent.register_initial_state(self, game_state)
+        self.start = game_state.get_agent_position(self.index)
+        self._analyse_map(game_state)
+        # The first of our agents to register in a game (re)creates the team state
+        team = self.get_team(game_state)
+        if self.index == min(team) or self.red not in TEAM_STATE:
+            TEAM_STATE[self.red] = {
+                'tracker': EnemyTracker(self, game_state),
+                'roles': {},
+                'quiet_turns': 0,     # our turns in a row with no invader
+            }
+
+    @property
+    def team_state(self):
+        return TEAM_STATE[self.red]
+
+    @property
+    def tracker(self):
+        return self.team_state['tracker']
+
+    def _analyse_map(self, game_state):
+        walls = game_state.get_walls()
+        self.width, self.height = walls.width, walls.height
+        # Normaliser for distances: rough upper bound of maze distances
+        self.norm = float(self.width + self.height)
+
+        self.cells = [(x, y) for x in range(self.width) for y in range(self.height)
+                      if not walls[x][y]]
+        cell_set = set(self.cells)
+        self.neighbours = {c: [n for n in self._adjacent(c) if n in cell_set] for c in self.cells}
+
+        # Home border: our side's column adjacent to the midline
+        mid = self.width // 2
+        border_x = mid - 1 if self.red else mid
+        self.home_border = [(border_x, y) for y in range(self.height) if not walls[border_x][y]]
+
+        self.dead_end_depth = self._compute_dead_ends()
+        self.home_dist = self._multi_source_dist(self.home_border)
+
+    @staticmethod
+    def _adjacent(cell):
+        x, y = cell
+        return [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]
+
+    def _compute_dead_ends(self):
+        """
+        Depth of each cell inside a dead end = number of steps needed to get
+        back to a cell that has an escape route (a cell on a cycle).
+        Cells not in a dead end get depth 0.
+        Done by repeatedly peeling cells with <= 1 remaining neighbour.
+        """
+        degree = {c: len(self.neighbours[c]) for c in self.cells}
+        removed = set()
+        queue = deque(c for c in self.cells if degree[c] <= 1)
+        while queue:
+            c = queue.popleft()
+            if c in removed:
+                continue
+            removed.add(c)
+            for n in self.neighbours[c]:
+                if n not in removed:
+                    degree[n] -= 1
+                    if degree[n] <= 1:
+                        queue.append(n)
+
+        depth = {c: 0 for c in self.cells}
+        core = [c for c in self.cells if c not in removed]
+        if not core:          # maze is a tree: no meaningful dead-end info
+            return depth
+        # BFS from the core into the peeled (dead-end) cells
+        frontier = deque(core)
+        seen = set(core)
+        while frontier:
+            c = frontier.popleft()
+            for n in self.neighbours[c]:
+                if n not in seen:
+                    seen.add(n)
+                    depth[n] = depth[c] + 1
+                    frontier.append(n)
+        return depth
+
+    # ---------------------------------------------------------------- helpers
+
+    def get_successor(self, game_state, action):
+        successor = game_state.generate_successor(self.index, action)
+        pos = successor.get_agent_state(self.index).get_position()
+        if pos != nearest_point(pos):
+            return successor.generate_successor(self.index, action)
+        return successor
+
+    def dist(self, a, b):
+        return self.get_maze_distance(a, b)
+
+    def dist_home(self, pos):
+        return min(self.dist(pos, b) for b in self.home_border)
+
+    def moves_left(self, game_state):
+        """Moves this agent still gets (timeleft counts all four agents)."""
+        return game_state.data.timeleft // 4
+
+    def visible_enemies(self, game_state):
+        out = []
+        for i in self.get_opponents(game_state):
+            st = game_state.get_agent_state(i)
+            if st.get_position() is not None:
+                out.append((i, st))
+        return out
+
+    def dangerous_ghosts(self, game_state, pos):
+        """(distance, state) of visible enemy ghosts that can eat us at `pos`."""
+        out = []
+        for _, st in self.visible_enemies(game_state):
+            if st.is_pacman:
+                continue
+            d = self.dist(pos, st.get_position())
+            if st.scared_timer > d + SAFE_SCARED_MARGIN:
+                continue
+            out.append((d, st))
+        return out
+
+    def num_invaders(self, game_state):
+        """Enemies on our side. `is_pacman` is known even when they are not visible."""
+        return sum(1 for i in self.get_opponents(game_state)
+                   if game_state.get_agent_state(i).is_pacman)
+
+    def our_lead(self, game_state):
+        return self.get_score(game_state)   # already signed for our colour
+
+    def current_role(self, game_state):
+        """
+        Dynamic roles on top of the default (first = attacker, second = defender):
+          * attacker helps defending when 2 invaders are in, or when we are
+            ahead near the end (only once it has nothing to bring home);
+          * defender raids when nobody has attacked us for a while, and comes
+            back as soon as an invader appears.
+        """
+        ts = self.team_state
+        invaders = self.num_invaders(game_state)
+        me = game_state.get_agent_state(self.index)
+        carrying = me.num_carrying
+        moves_left = self.moves_left(game_state)
+        lead = self.our_lead(game_state)
+        protect_lead = lead > 0 and moves_left < 80
+
+        if self.role == 'offense':
+            role = 'offense'
+            if carrying == 0 and (invaders >= 2 or protect_lead):
+                role = 'defense'
+        else:
+            role = 'defense'
+            if RAID_ENABLED and invaders == 0 and ts['quiet_turns'] >= RAID_AFTER_QUIET_TURNS \
+                    and moves_left > 40 and not protect_lead:
+                role = 'offense'
+        ts['roles'][self.index] = role
+        return role
+
+    def teammate_role(self, game_state):
+        mate = [i for i in self.get_team(game_state) if i != self.index][0]
+        return self.team_state['roles'].get(mate)
+
+    def update_tracking(self, game_state):
+        """Called once per turn, before deciding."""
+        tracker = self.tracker
+        # Exactly one enemy moved since the previous agent's turn: the one
+        # whose index comes just before ours.
+        moved = (self.index - 1) % game_state.get_num_agents()
+        if moved in tracker.enemies and self.get_previous_observation() is not None:
+            tracker.elapse(moved)
+        tracker.observe(game_state, self)
+        if self.num_invaders(game_state) == 0:
+            self.team_state['quiet_turns'] += 1
+        else:
+            self.team_state['quiet_turns'] = 0
+
+    def invader_positions(self, game_state):
+        """Exact positions of visible invaders, else most likely belief positions."""
+        out = []
+        for i in self.get_opponents(game_state):
+            st = game_state.get_agent_state(i)
+            if not st.is_pacman:
+                continue
+            pos = st.get_position()
+            out.append(pos if pos is not None else self.tracker.most_likely(i))
+        return out
+
+    # --------------------------------------------------------------- Q-values
+
+    def get_q(self, game_state, action, role):
+        return self.get_features(game_state, action, role) * self.weights[role]
+
+    def get_features(self, game_state, action, role):
+        if role == 'offense':
+            return self.offense_features(game_state, action)
+        return self.defense_features(game_state, action)
+
+    def choose_action(self, game_state):
+        t0 = time.time()
+        self.update_tracking(game_state)
+        role = self.current_role(game_state)
+
+        if self.training and self.last_state is not None:
+            self._learn(self.last_state, self.last_action, self.last_role, game_state)
+
+        actions = game_state.get_legal_actions(self.index)
+
+        # Chased by a ghost: the escape search overrides the Q-policy
+        if ESCAPE_ENABLED and role == 'offense':
+            esc = self.escape_action(game_state, t0)
+            if esc in actions:
+                self.last_state, self.last_action, self.last_role = game_state, esc, role
+                return esc
+
+        best_val, best_actions = float('-inf'), []
+        for a in actions:
+            if time.time() - t0 > MOVE_BUDGET:
+                break
+            v = self.get_q(game_state, a, role)
+            if v > best_val:
+                best_val, best_actions = v, [a]
+            elif v == best_val:
+                best_actions.append(a)
+        if not best_actions:  # out of time before evaluating anything
+            best_actions = [a for a in actions if a != Directions.STOP] or actions
+
+        action = random.choice(best_actions)
+        if self.training and random.random() < EPSILON:
+            action = random.choice(actions)
+
+        self.last_state, self.last_action, self.last_role = game_state, action, role
+        return action
+
+    # ------------------------------------------------------------ escape search
+
+    def escape_action(self, game_state, t0):
+        """
+        Short adversarial search used when we are a Pacman and a dangerous
+        ghost is close. Runs on a lightweight grid model (not GameState):
+          * we pick any move (max node),
+          * each threatening ghost moves to a neighbour that gets it closest
+            to us (worst case among ties) - ghosts are modelled as chasers,
+          * leaves: death, reaching home, eating a capsule, or a heuristic.
+        Iterative deepening until ESCAPE_BUDGET; returns None if no threat.
+        """
+        me = game_state.get_agent_state(self.index)
+        my_pos = game_state.get_agent_position(self.index)
+        ghosts = [st.get_position() for d, st in self.dangerous_ghosts(game_state, my_pos)
+                  if d <= ESCAPE_TRIGGER]
+        if not me.is_pacman or not ghosts:
+            return None
+        ghosts = tuple(sorted((int(x), int(y)) for x, y in ghosts))
+        carrying = me.num_carrying
+        capsules = set(self.get_capsules(game_state))
+        food_dist = self._multi_source_dist(self.get_food(game_state).as_list())
+
+        legal = game_state.get_legal_actions(self.index)
+        moves = {}
+        for a in legal:
+            dx, dy = Actions.direction_to_vector(a)
+            moves[a] = (int(my_pos[0] + dx), int(my_pos[1] + dy))
+
+        best_action, depth = None, 1
+        while depth <= ESCAPE_MAX_DEPTH and time.time() - t0 < ESCAPE_BUDGET:
+            memo = {}
+            try:
+                vals = {a: self._esc_after_my_move(p, ghosts, depth - 1, carrying, capsules,
+                                                   food_dist, memo, t0)
+                        for a, p in moves.items()}
+            except TimeoutError:
+                break
+            top = max(vals.values())
+            cands = [a for a, v in vals.items() if v == top]
+            # Prefer not stopping when values tie
+            best_action = next((a for a in cands if a != Directions.STOP), cands[0])
+            if top <= -ESCAPE_DEATH / 2:
+                break          # every line loses: deeper search will not help
+            depth += 1
+        return best_action
+
+    def _esc_after_my_move(self, pos, ghosts, depth, carrying, capsules, food_dist, memo, t0):
+        """Value after we moved to `pos`: a MIN node where the ghosts reply."""
+        if pos in ghosts:
+            return -ESCAPE_DEATH - depth            # walked into a ghost (dying later is less bad)
+        if not self._is_pacman_cell(pos):
+            return ESCAPE_HOME + 10 * carrying + depth
+        if pos in capsules:
+            return ESCAPE_CAPSULE + depth
+        key = (pos, ghosts, depth)
+        if key in memo:
+            return memo[key]
+        if time.time() - t0 > ESCAPE_BUDGET:
+            raise TimeoutError
+
+        # Each ghost only considers chasing moves (those that minimise its
+        # distance to us); the min over all their combinations is the worst case.
+        per_ghost = []
+        for g in ghosts:
+            opts = self.neighbours[g] + [g]
+            best = min(self.dist(o, pos) for o in opts)
+            per_ghost.append([o for o in opts if self.dist(o, pos) == best])
+        replies = {tuple(sorted(combo)) for combo in itertools.product(*per_ghost)}
+
+        val = float('inf')
+        for new_ghosts in replies:
+            if pos in new_ghosts:
+                v = -ESCAPE_DEATH - depth
+            elif depth == 0:
+                v = self._esc_eval(pos, new_ghosts, carrying, food_dist)
+            else:
+                v = max(self._esc_after_my_move(n, new_ghosts, depth - 1, carrying, capsules,
+                                                food_dist, memo, t0)
+                        for n in self.neighbours[pos] + [pos])
+            val = min(val, v)
+        memo[key] = val
+        return val
+
+    def _esc_eval(self, pos, ghosts, carrying, food_dist):
+        g = min(self.dist(pos, gh) for gh in ghosts)
+        score = 10.0 * min(g, 6)
+        depth = self.dead_end_depth.get(pos, 0)
+        if depth > 0 and 2 * depth >= g:
+            score -= 40.0                            # inside a dead end the ghost can close
+        if carrying > 0:
+            score -= 3.0 * self.home_dist[pos]
+        else:
+            score -= 1.0 * food_dist.get(pos, 0)
+        return score
+
+    def _is_pacman_cell(self, pos):
+        """True if standing on `pos` makes us a Pacman (enemy half)."""
+        return (pos[0] >= self.width // 2) if self.red else (pos[0] < self.width // 2)
+
+    def _multi_source_dist(self, sources):
+        """BFS distance from every cell to the nearest of `sources`."""
+        dist = {}
+        frontier = deque()
+        for s in sources:
+            s = (int(s[0]), int(s[1]))
+            dist[s] = 0
+            frontier.append(s)
+        while frontier:
+            c = frontier.popleft()
+            for n in self.neighbours[c]:
+                if n not in dist:
+                    dist[n] = dist[c] + 1
+                    frontier.append(n)
+        return dist
+
+    # ------------------------------------------------------------ features
+
+    def _base_move_features(self, game_state, action, features):
+        if action == Directions.STOP:
+            features['stop'] = 1.0
+        rev = Directions.REVERSE[game_state.get_agent_state(self.index).configuration.direction]
+        if action == rev:
+            features['reverse'] = 1.0
+
+    def offense_features(self, game_state, action):
+        f = util.Counter()
+        f['bias'] = 1.0
+        succ = self.get_successor(game_state, action)
+        my_state = succ.get_agent_state(self.index)
+        my_pos = my_state.get_position()
+        old_pos = game_state.get_agent_position(self.index)
+        old_state = game_state.get_agent_state(self.index)
+
+        # Death: we were teleported back to spawn
+        if my_pos == self.start and self.dist(old_pos, self.start) > 1:
+            f['died'] = 1.0
+            return f
+
+        food = self.get_food(game_state)
+        food_list = self.get_food(succ).as_list()
+        if food[int(my_pos[0])][int(my_pos[1])]:
+            f['eats_food'] = 1.0
+        if food_list:
+            f['dist_food'] = min(self.dist(my_pos, p) for p in food_list) / self.norm
+
+        # Carrying food is worth nothing until it is returned home
+        carrying = my_state.num_carrying
+        home_d = self.dist_home(my_pos)
+        f['return_cost'] = carrying * home_d / self.norm
+        delivered = my_state.num_returned - old_state.num_returned
+        if delivered > 0:
+            f['deposit'] = delivered / 5.0
+
+        # Threats
+        ghosts = self.dangerous_ghosts(game_state, my_pos)
+        if ghosts and my_state.is_pacman:
+            g_d = min(d for d, _ in ghosts)
+            if g_d <= 1:
+                f['ghost_adjacent'] = 1.0
+            # Entering a dead end deeper than the ghost lets us get back out of.
+            # Checked for every visible ghost: by the time it is close it is too late.
+            depth = self.dead_end_depth.get((int(my_pos[0]), int(my_pos[1])), 0)
+            if depth > 0 and 2 * depth >= g_d:
+                f['trapped'] = 1.0
+            if g_d <= GHOST_DANGER_RADIUS:
+                f['ghost_near'] = (GHOST_DANGER_RADIUS + 1 - g_d) / GHOST_DANGER_RADIUS
+                caps = self.get_capsules(succ)
+                if caps:
+                    f['dist_capsule'] = min(self.dist(my_pos, c) for c in caps) / self.norm
+                if my_pos in self.get_capsules(game_state):
+                    f['eats_capsule'] = 1.0
+
+        # End-game / time-out: bring food home no matter what
+        food_left = len(food.as_list())
+        # A raiding defender only grabs a little and hurries back
+        raid_full = self.role == 'defense' and carrying >= RAID_CARRY_LIMIT
+        must_return = carrying > 0 and (
+            food_left <= 2 or self.moves_left(game_state) <= home_d + 5 or raid_full)
+        if must_return:
+            f['go_home'] = home_d / self.norm
+
+        self._base_move_features(game_state, action, f)
+        return f
+
+    def defense_features(self, game_state, action):
+        f = util.Counter()
+        f['bias'] = 1.0
+        succ = self.get_successor(game_state, action)
+        my_state = succ.get_agent_state(self.index)
+        my_pos = my_state.get_position()
+
+        f['on_defense'] = 0.0 if my_state.is_pacman else 1.0
+        # is_pacman is always known, so this also counts invisible invaders;
+        # it drops when our move eats an invader (it respawns as a ghost)
+        f['num_invaders'] = self.num_invaders(succ)
+
+        scared = my_state.scared_timer > 0
+        visible_invaders = [st for _, st in self.visible_enemies(game_state) if st.is_pacman]
+        target = self._defense_target(game_state)
+
+        if not scared and any(st.get_position() == my_pos for st in visible_invaders):
+            f['kills_invader'] = 1.0   # we step onto an invader and eat it
+        elif target is not None:
+            d = self.dist(my_pos, target)
+            if scared:
+                # Shadow the invader from distance 2 without touching it
+                f['invader_dist'] = abs(d - 2) / self.norm
+                if d <= 1:
+                    f['scared_close'] = 1.0
+            else:
+                f['invader_dist'] = d / self.norm
+        else:
+            f['patrol_dist'] = self.dist(my_pos, self._patrol_target(game_state)) / self.norm
+
+        self._base_move_features(game_state, action, f)
+        return f
+
+    def _defense_target(self, game_state):
+        """
+        Invader to chase (exact if visible, else most likely position).
+        With two defenders and two invaders, split them so that the total
+        distance is minimal instead of both chasing the same one.
+        """
+        targets = self.invader_positions(game_state)
+        if not targets:
+            return None
+        my_pos = game_state.get_agent_position(self.index)
+        if len(targets) >= 2 and self.teammate_role(game_state) == 'defense':
+            mate = [i for i in self.get_team(game_state) if i != self.index][0]
+            mate_pos = game_state.get_agent_position(mate)
+            a, b = targets[0], targets[1]
+            if self.dist(my_pos, a) + self.dist(mate_pos, b) <= \
+                    self.dist(my_pos, b) + self.dist(mate_pos, a):
+                return a
+            return b
+        return min(targets, key=lambda t: self.dist(my_pos, t))
+
+    def _patrol_target(self, game_state):
+        """
+        No invaders: wait at the border cell closest to where the nearest
+        enemy most likely is (that is where it will cross).
+        """
+        tracker = self.tracker
+        guesses = [tracker.most_likely(i) for i in tracker.enemies]
+        guesses = [g for g in guesses if g is not None]
+        if guesses:
+            nearest = min(guesses, key=lambda g: min(self.dist(g, b) for b in self.home_border))
+            return min(self.home_border, key=lambda b: self.dist(b, nearest))
+        food = self.get_food_you_are_defending(game_state).as_list()
+        if not food:
+            return self.start
+        return min(self.home_border,
+                   key=lambda b: sum(self.dist(b, p) for p in food) / len(food))
+
+    # ------------------------------------------------------------ learning
+
+    def _reward(self, prev, cur):
+        """
+        Reward for the transition prev -> cur (our action + the 3 other agents),
+        scaled by REWARD_SCALE so returns live on the same scale as the weights.
+        """
+        r = -0.1
+        p_st, c_st = prev.get_agent_state(self.index), cur.get_agent_state(self.index)
+        r += 10.0 * (self.get_score(cur) - self.get_score(prev))      # food delivered
+        if c_st.num_carrying > p_st.num_carrying:
+            r += 1.0                                                   # food picked up
+        p_pos, c_pos = prev.get_agent_position(self.index), cur.get_agent_position(self.index)
+        if c_pos == self.start and self.dist(p_pos, self.start) > 1:
+            r -= 20.0 + 2.0 * p_st.num_carrying                        # we died
+        lost = len(self.get_food_you_are_defending(prev).as_list()) - \
+            len(self.get_food_you_are_defending(cur).as_list())
+        r -= 1.0 * max(lost, 0)                                        # enemy ate our food
+        # Invader eaten: it was a visible Pacman next to us and is a ghost again
+        for i in self.get_opponents(prev):
+            e_prev = prev.get_agent_state(i)
+            if e_prev.is_pacman and e_prev.get_position() is not None and \
+                    self.dist(p_pos, e_prev.get_position()) <= 1 and \
+                    not cur.get_agent_state(i).is_pacman:
+                r += 5.0
+        return REWARD_SCALE * r
+
+    def _learn(self, prev, action, role, cur):
+        r = self._reward(prev, cur)
+        nxt = max(self.get_q(cur, a, role) for a in cur.get_legal_actions(self.index))
+        feats = self.get_features(prev, action, role)
+        diff = (r + GAMMA * nxt) - feats * self.weights[role]
+        diff = max(-TD_CLIP, min(TD_CLIP, diff))
+        for k, v in feats.items():
+            if k in FIXED_FEATURES:
+                continue
+            self.weights[role][k] += ALPHA * diff * v
+
+    def final(self, game_state):
+        if self.training and self.last_state is not None:
+            self._learn(self.last_state, self.last_action, self.last_role, game_state)
+            save_weights(self.weights)
+        self.last_state = None
+        CaptureAgent.final(self, game_state)
+
+
+class OffensiveAgent(QAgent):
+    role = 'offense'
+
+
+class DefensiveAgent(QAgent):
+    role = 'defense'

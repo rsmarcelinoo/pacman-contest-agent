@@ -1,0 +1,24 @@
+round 1: last-game wins 6/8
+   defense: bias=-6.1, invader_dist=-29.9, kills_invader=99.3, num_invaders=-98.8, on_defense=93.3, patrol_dist=-12.0, reverse=-1.5, scared_close=-50.0, stop=-9.9
+   offense: bias=0.8, deposit=50.9, died=-200.0, dist_capsule=-20.0, dist_food=-19.8, eats_capsule=30.0, eats_food=10.0, ghost_adjacent=-100.1, ghost_near=-10.1, go_home=-100.0, return_cost=-4.0, reverse=-1.1, stop=-4.9, trapped=-40.0
+round 2: last-game wins 8/8
+   defense: bias=-11.6, invader_dist=-29.7, kills_invader=98.6, num_invaders=-97.3, on_defense=87.2, patrol_dist=-13.7, reverse=-1.9, scared_close=-50.0, stop=-9.8
+   offense: bias=1.3, deposit=51.6, died=-200.0, dist_capsule=-20.1, dist_food=-19.7, eats_capsule=30.0, eats_food=10.0, ghost_adjacent=-100.3, ghost_near=-10.3, go_home=-100.0, return_cost=-4.2, reverse=-1.0, stop=-5.1, trapped=-40.2
+round 3: last-game wins 4/8
+   defense: bias=-15.3, invader_dist=-29.5, kills_invader=98.0, num_invaders=-96.0, on_defense=83.2, patrol_dist=-14.9, reverse=-2.2, scared_close=-50.0, stop=-9.6
+   offense: bias=1.7, deposit=52.2, died=-200.1, dist_capsule=-20.1, dist_food=-19.5, eats_capsule=30.0, eats_food=10.0, ghost_adjacent=-100.4, ghost_near=-10.4, go_home=-100.0, return_cost=-4.3, reverse=-1.1, stop=-5.0, trapped=-40.2
+round 4: last-game wins 7/8
+   defense: bias=-18.4, invader_dist=-29.2, kills_invader=97.4, num_invaders=-94.4, on_defense=79.6, patrol_dist=-16.2, reverse=-2.4, scared_close=-50.0, stop=-9.4
+   offense: bias=2.3, deposit=52.9, died=-200.1, dist_capsule=-20.1, dist_food=-19.4, eats_capsule=29.9, eats_food=10.0, ghost_adjacent=-100.5, ghost_near=-10.6, go_home=-100.0, return_cost=-4.5, reverse=-1.1, stop=-5.1, trapped=-40.3
+round 5: last-game wins 6/8
+   defense: bias=-21.6, invader_dist=-29.0, kills_invader=96.7, num_invaders=-92.5, on_defense=76.0, patrol_dist=-17.3, reverse=-2.7, scared_close=-50.0, stop=-9.2
+   offense: bias=2.7, deposit=53.5, died=-200.1, dist_capsule=-20.2, dist_food=-19.3, eats_capsule=29.9, eats_food=10.0, ghost_adjacent=-100.7, ghost_near=-10.8, go_home=-100.0, return_cost=-4.9, reverse=-1.1, stop=-5.3, trapped=-40.5
+round 6: last-game wins 5/8
+   defense: bias=-23.3, invader_dist=-28.5, kills_invader=96.3, num_invaders=-90.5, on_defense=73.8, patrol_dist=-18.3, reverse=-2.8, scared_close=-50.0, stop=-9.0
+   offense: bias=3.1, deposit=54.1, died=-200.1, dist_capsule=-20.2, dist_food=-19.2, eats_capsule=29.9, eats_food=10.0, ghost_adjacent=-100.8, ghost_near=-10.9, go_home=-100.0, return_cost=-5.1, reverse=-1.1, stop=-5.2, trapped=-40.5
+round 7: last-game wins 8/8
+   defense: bias=-25.4, invader_dist=-28.2, kills_invader=95.6, num_invaders=-88.4, on_defense=71.2, patrol_dist=-19.1, reverse=-3.0, scared_close=-50.1, stop=-8.8
+   offense: bias=3.4, deposit=54.7, died=-200.2, dist_capsule=-20.3, dist_food=-19.1, eats_capsule=29.9, eats_food=9.9, ghost_adjacent=-100.9, ghost_near=-11.2, go_home=-100.0, return_cost=-5.3, reverse=-1.1, stop=-5.3, trapped=-40.7
+round 8: last-game wins 6/8
+   defense: bias=-27.0, invader_dist=-27.9, kills_invader=95.0, num_invaders=-86.3, on_defense=69.2, patrol_dist=-19.9, reverse=-3.0, scared_close=-50.1, stop=-8.6
+   offense: bias=4.0, deposit=55.4, died=-200.2, dist_capsule=-20.3, dist_food=-19.0, eats_capsule=29.9, eats_food=9.9, ghost_adjacent=-101.0, ghost_near=-11.3, go_home=-100.0, return_cost=-5.5, reverse=-1.2, stop=-5.3, trapped=-40.8

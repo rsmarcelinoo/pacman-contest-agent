@@ -1,9 +1,10 @@
 venv/
-weights.json
 __pycache__/
-venv/
-weights.json
-__pycache__/
-venv/
-weights.json
-__pycache__/
+/weights.json
+training/worker_*.json
+training/frozen_team.py
+training/my_team_trained.py
+training/tune/
+opponents/external/
+opponents/custom/__pycache__/
+training/tune_log_clean.txt
