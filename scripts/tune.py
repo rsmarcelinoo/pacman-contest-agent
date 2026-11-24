@@ -90,11 +90,27 @@ class PoolMatch:
     def __init__(self, include_slow=False):
         self.pool = load_pool(include_slow)
         self.stats = {n: [0.0, 0] for n, _ in self.pool}   # name -> [sum of best's score, games]
+        self._seed_from_league()
+
+    def _seed_from_league(self):
+        """Start from opponents/RESULTS.md so hard opponents are favoured from the first iteration."""
+        path = os.path.join(os.path.dirname(OUT), 'opponents', 'RESULTS.md')
+        if not os.path.exists(path):
+            return
+        for line in open(path):
+            cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            if len(cells) >= 5 and cells[0] in self.stats and cells[1].isdigit():
+                w, t, l = int(cells[1]), int(cells[2]), int(cells[3])
+                m = float(cells[4])
+                n = w + t + l
+                self.stats[cells[0]] = [20 * w + 10 * t + n * max(-10.0, min(10.0, m)), n]
 
     def weight(self, name):
+        """Games vs opponents we always crush say nothing (both versions win), so they are rarely picked."""
         tot, n = self.stats[name]
         avg = tot / n if n else 15.0          # unknown opponent: treat as medium
-        return 1.0 + 4.0 * (30.0 - avg) / 30.0  # 1 (always crushed) .. 5 (always lose)
+        hard = max(0.0, min(1.0, (30.0 - avg) / 30.0))   # 0 = always crushed, 1 = always lose
+        return 0.2 + 10.0 * hard ** 2
 
     def __call__(self, cand_file, best_file, games, jobs, rng):
         names = [n for n, _ in self.pool]
@@ -113,7 +129,10 @@ class PoolMatch:
         w = sum(game_score(c) > game_score(b) for c, b in zip(cand_r, best_r))   # paired comparisons
         l = sum(game_score(c) < game_score(b) for c, b in zip(cand_r, best_r))
         gain = sum(game_score(c) - game_score(b) for c, b in zip(cand_r, best_r))
-        errors = sum(r['result'] == 'error' or r['crashed'] or r['warnings'] > 0 for r in cand_r)
+        # crashes / forfeits always count; a single slow move in the whole batch is tolerated
+        errors = sum(r['result'] == 'error' or r['crashed'] for r in cand_r)
+        warnings = sum(r['warnings'] for r in cand_r)
+        errors += warnings if warnings > 1 else 0
         return w, l, int(gain), errors
 
 
