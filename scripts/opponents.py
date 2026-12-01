@@ -5,6 +5,7 @@ Opponent pool: other teams' public agents + our own custom test teams.
     python scripts/opponents.py screen           # 2 games each vs baseline: does it run? how slow?
     python scripts/opponents.py league -n 6      # our my_team.py vs every pool opponent
     python scripts/opponents.py list             # show the pool
+    python scripts/opponents.py compare -t A.py -o B.py   # merge gate: hard + held-out opponents
 
 Files:
   opponents/sources.json   which public repos/files/commits we use (committed)
@@ -35,6 +36,8 @@ SOURCES = os.path.join(OPP, 'sources.json')
 POOL = os.path.join(OPP, 'pool.json')
 RESULTS = os.path.join(OPP, 'RESULTS.md')
 SLOW = 240   # seconds per game; slower teams are kept out of the tuning pool
+# never used by tune.py --pool, only by `compare`: an honest check that tuning did not overfit the pool
+HELD_OUT = ['other_team', 'other_team', 'other_team', 'other_team', 'other_team']
 
 
 def custom_teams():
@@ -42,7 +45,17 @@ def custom_teams():
                   if f.endswith('.py') and not f.startswith('_'))
 
 
-def load_pool(include_slow=False):
+def hardest(k=10):
+    """The k opponents we did worst against in the last league (opponents/RESULTS.md)."""
+    rows = []
+    for line in open(RESULTS):
+        c = [x.strip() for x in line.strip().strip('|').split('|')]
+        if len(c) >= 5 and c[1].isdigit() and c[0] not in HELD_OUT:
+            rows.append((int(c[1]) - int(c[3]), float(c[4]), c[0]))
+    return [n for _, _, n in sorted(rows)[:k]]
+
+
+def load_pool(include_slow=False, exclude_held_out=False):
     """[(name, path)] usable as opponents."""
     pool = [('custom/' + os.path.basename(p)[:-3], p) for p in custom_teams()]
     info = json.load(open(POOL)) if os.path.exists(POOL) else {}
@@ -50,6 +63,8 @@ def load_pool(include_slow=False):
         path = os.path.join(EXT, name + '.py')
         if r['status'] == 'ok' and os.path.exists(path) and (include_slow or r['seconds'] <= SLOW):
             pool.append((name, path))
+    if exclude_held_out:
+        pool = [(n, p) for n, p in pool if n not in HELD_OUT]
     return pool
 
 
@@ -133,6 +148,38 @@ def league(args):
     print('\n'.join(lines))
 
 
+def compare(args):
+    """Paired test of two team files: same opponents, maps and colours. The merge gate."""
+    a, b = os.path.abspath(args.team), os.path.abspath(args.other)
+    pool = dict(load_pool(include_slow=True))
+    groups = {'hard': args.only or hardest(args.hard), 'held-out': [] if args.only else HELD_OUT}
+    rng = random.Random(args.seed)
+    seeds = [rng.randint(0, 10 ** 6) for _ in range(args.games // 2)]
+    jobs = [(g, o, s, red, f) for g, opps in groups.items() for o in opps
+            for s in seeds for red in (True, False) for f in (a, b)]
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        res = list(ex.map(lambda j: play(j[4], pool[j[1]], j[2], j[3]), jobs))
+    pts = {'win': 1.0, 'tie': 0.5}
+    print(f'A = {os.path.relpath(a, ROOT)}   B = {os.path.relpath(b, ROOT)}   {args.games} games per opponent')
+    for g, opps in groups.items():
+        if not opps:
+            continue
+        print(f'\n[{g}]  {"opponent":<22}{"A W-T-L":>10}{"B W-T-L":>10}{"A-B pts":>9}{"A-B margin":>12}')
+        tot = [0.0, 0.0, 0, 0]
+        for o in opps:
+            ra = [r for j, r in zip(jobs, res) if j[0] == g and j[1] == o and j[4] == a]
+            rb = [r for j, r in zip(jobs, res) if j[0] == g and j[1] == o and j[4] == b]
+            wtl = lambda rs: '-'.join(str(sum(r['result'] == k for r in rs)) for k in ('win', 'tie', 'loss'))
+            pa, pb = sum(pts.get(r['result'], 0) for r in ra), sum(pts.get(r['result'], 0) for r in rb)
+            ma, mb = sum(r['margin'] for r in ra), sum(r['margin'] for r in rb)
+            tot[0] += pa; tot[1] += pb; tot[2] += ma; tot[3] += mb
+            print(f'       {o:<22}{wtl(ra):>10}{wtl(rb):>10}{pa - pb:>+9.1f}{ma - mb:>+12d}')
+        n = len(opps) * args.games
+        print(f'       {"TOTAL":<22}{tot[0] / n:>9.0%} {tot[1] / n:>9.0%}{tot[0] - tot[1]:>+9.1f}{tot[2] - tot[3]:>+12d}')
+    bad = [(j[4] == a and 'A' or 'B', r) for j, r in zip(jobs, res) if r['crashed'] or r['warnings']]
+    print(f'\nwarnings/crashes: A {sum(1 for t, _ in bad if t == "A")}, B {sum(1 for t, _ in bad if t == "B")}')
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -149,13 +196,21 @@ def main():
     lg.add_argument('-s', '--seed', type=int, default=1)
     lg.add_argument('--slow', action='store_true', help='include slow teams')
     lg.add_argument('--out', default=RESULTS)
+    c = sub.add_parser('compare', help='paired gate: team A vs team B on hard + held-out opponents')
+    c.add_argument('-t', '--team', default=os.path.join(ROOT, 'my_team.py'), help='team A')
+    c.add_argument('-o', '--other', required=True, help='team B')
+    c.add_argument('-n', '--games', type=int, default=8, help='games per opponent (even)')
+    c.add_argument('--hard', type=int, default=10, help='number of hardest opponents')
+    c.add_argument('--only', nargs='*', help='use these opponents instead')
+    c.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
+    c.add_argument('-s', '--seed', type=int, default=7)
     sub.add_parser('list')
     args = p.parse_args()
     if args.cmd == 'list':
         for name, path in load_pool(include_slow=True):
             print(name)
     else:
-        {'fetch': fetch, 'screen': screen, 'league': league}[args.cmd](args)
+        {'fetch': fetch, 'screen': screen, 'league': league, 'compare': compare}[args.cmd](args)
 
 
 if __name__ == '__main__':

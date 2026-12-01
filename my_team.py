@@ -470,6 +470,17 @@ class QAgent(CaptureAgent):
         return self.defense_features(game_state, action)
 
     def choose_action(self, game_state):
+        """Never crash: any exception costs the whole game, so fall back to a safe move."""
+        try:
+            return self._choose_action(game_state)
+        except Exception:
+            if os.environ.get('PACMAN_DEBUG'):   # development: show the bug
+                raise
+            actions = game_state.get_legal_actions(self.index)
+            moving = [a for a in actions if a != Directions.STOP]
+            return random.choice(moving or actions)
+
+    def _choose_action(self, game_state):
         t0 = time.time()
         self.update_tracking(game_state)
         role = self.current_role(game_state)
@@ -478,6 +489,7 @@ class QAgent(CaptureAgent):
             self._learn(self.last_state, self.last_action, self.last_role, game_state)
 
         actions = game_state.get_legal_actions(self.index)
+        self.food_target = self._plan_food_target(game_state) if role == 'offense' else None
 
         # Chased by a ghost: the escape search overrides the Q-policy
         if ESCAPE_ENABLED and role == 'offense':
@@ -648,7 +660,10 @@ class QAgent(CaptureAgent):
         food_list = self.get_food(succ).as_list()
         if food[int(my_pos[0])][int(my_pos[1])]:
             f['eats_food'] = 1.0
-        if food_list:
+        target = getattr(self, 'food_target', None)
+        if target is not None and target in food_list:
+            f['dist_food'] = self.dist(my_pos, target) / self.norm
+        elif food_list:
             f['dist_food'] = min(self.dist(my_pos, p) for p in food_list) / self.norm
 
         # Carrying food is worth nothing until it is returned home
@@ -742,6 +757,62 @@ class QAgent(CaptureAgent):
                 return a
             return b
         return min(targets, key=lambda t: self.dist(my_pos, t))
+
+    def _plan_food_target(self, game_state):
+        """
+        Dijkstra from our position where steps near danger cost extra:
+        next to a visible dangerous ghost = blocked, within 3 = +15, near a ghost's
+        believed position = +3, pocket cells while a ghost is within 6 = +4 per depth.
+        Target = food with the lowest cost, minus a bonus for food clusters.
+        """
+        import heapq
+        my_pos = game_state.get_agent_position(self.index)
+        food = self.get_food(game_state).as_list()
+        if not food or my_pos is None:
+            return None
+        ghosts = [st.get_position() for _, st in self.visible_enemies(game_state)
+                  if not st.is_pacman and st.scared_timer <= 3]
+        believed = []
+        for i in self.get_opponents(game_state):
+            st = game_state.get_agent_state(i)
+            if st.get_position() is None and not st.is_pacman:
+                g = self.tracker.most_likely(i)
+                if g is not None:
+                    believed.append(g)
+        ghost_near = any(self.dist(my_pos, g) <= 6 for g in ghosts)
+        extra = {}
+        for c in self.cells:
+            cost = 0.0
+            for g in ghosts:
+                d = abs(c[0] - g[0]) + abs(c[1] - g[1])
+                if d <= 1:
+                    cost += 1000.0
+                elif d <= 3:
+                    cost += 15.0
+            for g in believed:
+                if abs(c[0] - g[0]) + abs(c[1] - g[1]) <= 2:
+                    cost += 3.0
+            if ghost_near:
+                cost += 4.0 * self.dead_end_depth.get(c, 0)
+            if cost:
+                extra[c] = cost
+        start = (int(my_pos[0]), int(my_pos[1]))
+        dist = {start: 0.0}
+        heap = [(0.0, start)]
+        while heap:
+            d, c = heapq.heappop(heap)
+            if d > dist.get(c, 1e18):
+                continue
+            for n in self.neighbours[c]:
+                nd = d + 1.0 + extra.get(n, 0.0)
+                if nd < dist.get(n, 1e18):
+                    dist[n] = nd
+                    heapq.heappush(heap, (nd, n))
+        food_set = set(food)
+        def value(f):
+            cluster = sum(1 for g in food_set if abs(g[0] - f[0]) + abs(g[1] - f[1]) <= 2) - 1
+            return dist.get(f, 1e18) - 1.5 * cluster
+        return min(food, key=value)
 
     def _patrol_target(self, game_state):
         """

@@ -88,7 +88,7 @@ class PoolMatch:
     Opponents that the best weights do badly against are sampled more often (adaptive focus)."""
 
     def __init__(self, include_slow=False):
-        self.pool = load_pool(include_slow)
+        self.pool = load_pool(include_slow, exclude_held_out=True)
         self.stats = {n: [0.0, 0] for n, _ in self.pool}   # name -> [sum of best's score, games]
         self._seed_from_league()
 

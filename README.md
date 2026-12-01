@@ -69,7 +69,9 @@ python scripts/opponents.py league -n 4                       # my_team.py vs al
 | &nbsp;&nbsp;`_analyse_map` | Run once at start-up: free cells, neighbours, our **home border** cells, and **dead-end depth** of every cell. |
 | &nbsp;&nbsp;`current_role` | Dynamic role assignment each turn. |
 | &nbsp;&nbsp;`update_tracking` | Advances and corrects the tracker once per turn. |
-| &nbsp;&nbsp;`choose_action` | Evaluates `Q` for each legal action under a time guard, picks the best. |
+| &nbsp;&nbsp;`choose_action` | Safety net: calls `_choose_action`; on any exception plays a random legal move (re-raises if `PACMAN_DEBUG` is set). |
+| &nbsp;&nbsp;`_choose_action` | Plans the attacker's food target, evaluates `Q` for each legal action under a time guard, picks the best. |
+| &nbsp;&nbsp;`_plan_food_target` | Attacker route planning: Dijkstra with extra cost near ghosts (seen or believed) and in dead-end pockets; target = cheapest food minus a cluster bonus. |
 | &nbsp;&nbsp;`escape_action` | Adversarial escape search (minimax vs chasing ghosts). **Off** by default (`ESCAPE_ENABLED`). |
 | &nbsp;&nbsp;`offense_features` / `defense_features` | The features (below). |
 | &nbsp;&nbsp;`_reward`, `_learn`, `final` | Q-learning update (training only), save weights at game end. |
@@ -80,6 +82,7 @@ python scripts/opponents.py league -n 4                       # my_team.py vs al
 choose_action
  ├─ update_tracking      tracker: predict enemy move, apply noisy distance / visibility / eaten food
  ├─ current_role         offense or defense for this turn
+ ├─ _plan_food_target   offense only: safest food target (feeds the dist_food feature)
  ├─ (_learn)             training only: update weights from the previous transition
  └─ for each legal action: Q = features(successor) · weights[role]   (stop at 0.8 s)
 ```
@@ -196,8 +199,11 @@ pacman-contest/       contest framework (git submodule, do not modify)
 | Tuned weights (29 changes, `tune.py` head-to-head) | 38W 1T 1L, margin +45.2 | 46W 8T 26L vs hand weights |
 | Time limits now enforced in tests (`-c`) | — | still 0 warnings, 0 crashes |
 | **Current `main`** vs 82-team pool | — | **183W 105T 39L**; loses to other_team, other_team, other_team, other_team, other_team (see `opponents/FINDINGS.md`) |
+| **+ route planning + crash safety net** (26 Nov) | 20W 0T 0L, margin +40.0 | gate vs previous: hard +4.0 pts (42% → 48%), held-out +8.5 pts (26% → 48%). Intercept, flex, late-risk, raids, escape tested too: not merged (see FINDINGS) |
+| Pool-tuned weights (5 changes, tuned on the agent without route) | — | **worse** on top of route: hard −8.5, held-out −3.0 → not applied |
 
 ## Branches
 
-`main` holds the current best agent. Experiments with other tactics go in their own branches
-and are merged only if they beat `main` with `scripts/eval.py -o <main copy>`.
+`main` holds the current best agent. Experiments go in their own branches (or variant files)
+and are merged only if they pass the gate: `python scripts/opponents.py compare -t <new> -o <main copy>`,
+i.e. better on the 10 hardest pool opponents **and** not worse on the 5 held-out teams.
