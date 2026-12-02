@@ -160,6 +160,9 @@ CUT_ESCAPE_W = 1000.0
 CUT_DIST_W = 0.5
 
 RACE_CUT_INF = 10 ** 6
+# Scared raid: after they eat our capsule our ghosts are useless (and edible) at home for up to
+# 40 moves, but on their side they are ordinary Pacmen, so the scared defender attacks meanwhile.
+SCARED_RAID = 10           # 0 = off; attack while scared for more than this many moves
 TEAM_STATE = {}
 
 
@@ -465,6 +468,8 @@ class QAgent(CaptureAgent):
             if RAID_ENABLED and invaders == 0 and ts['quiet_turns'] >= RAID_AFTER_QUIET_TURNS \
                     and moves_left > 40 and not protect_lead:
                 role = 'offense'
+        if SCARED_RAID and role == 'defense' and me.scared_timer > SCARED_RAID and moves_left > 30:
+            role = 'offense'
         ts['roles'][self.index] = role
         return role
 
