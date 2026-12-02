@@ -36,10 +36,13 @@ SOURCES = os.path.join(OPP, 'sources.json')
 POOL = os.path.join(OPP, 'pool.json')
 RESULTS = os.path.join(OPP, 'RESULTS.md')
 SLOW = 240   # seconds per game; slower teams are kept out of the tuning pool
-# never used by tune.py --pool, only by `compare`: an honest check that tuning did not overfit the pool
-HELD_OUT = ['other_team', 'other_team', 'other_team', 'other_team', 'other_team']
-# strong teams that joined after the last league: always part of the hard group in `compare`
-EXTRA_HARD = ['other_team', 'other_team', 'other_team', 'other_team', 'other_team', 'other_team']
+# Opponent data (sources.json, pool.json, RESULTS.md, FINDINGS.md) and the named test sets are kept
+# local and git-ignored: they are about other students' teams. opponents/sets.local.json holds
+#   held_out:   never used by tune.py --pool, only by `compare` (honest overfitting check)
+#   extra_hard: strong teams that joined after the last league, always in the hard group of `compare`
+_SETS = json.load(open(os.path.join(OPP, 'sets.local.json'))) if os.path.exists(os.path.join(OPP, 'sets.local.json')) else {}
+HELD_OUT = _SETS.get('held_out', [])
+EXTRA_HARD = _SETS.get('extra_hard', [])
 
 
 STUB = """# loader stub written by opponents.py fetch: the real team is in external/{name}/
@@ -60,6 +63,8 @@ def custom_teams():
 def hardest(k=10):
     """The k opponents we did worst against in the last league (opponents/RESULTS.md)."""
     rows = []
+    if not os.path.exists(RESULTS):
+        return []
     for line in open(RESULTS):
         c = [x.strip() for x in line.strip().strip('|').split('|')]
         if len(c) >= 5 and c[1].isdigit() and c[0] not in HELD_OUT:

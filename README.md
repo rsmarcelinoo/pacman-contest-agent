@@ -50,7 +50,7 @@ python scripts/tune.py --hours 8                              # log: training/tu
 python scripts/tune.py --pool --hours 8                       # judged vs the opponent pool (recommended)
 python scripts/tune.py --apply                                # best weights -> my_team.py
 
-# opponent pool: other teams' public agents + our custom test teams (see opponents/FINDINGS.md)
+# opponent pool: other teams' public agents + our custom test teams
 python scripts/opponents.py fetch                             # download them (git-ignored)
 python scripts/opponents.py league -n 4                       # my_team.py vs all -> opponents/RESULTS.md
 ```
@@ -164,10 +164,10 @@ clipped to ±10). Opponents we do badly against are sampled up to 5× more often
 weights that beat our own previous version did not get better against other teams.
 
 ## Opponent pool (`opponents/`)
-82 sparring partners: 70 public entries from other teams (2019–2026, pinned in `opponents/sources.json`,
-downloaded by `scripts/opponents.py fetch`, never committed) and 12 custom edge-case teams we wrote
-(`opponents/custom/`). League results are in `opponents/RESULTS.md`. What the strong teams do and why we
-lose to them is in `opponents/FINDINGS.md`.
+About 110 sparring partners: public entries from other teams (2019–2026) plus 12 custom edge-case teams
+we wrote (`opponents/custom/`). The list of other teams' repos (`opponents/sources.json`), the downloaded
+code, the league results and our notes on them are kept **local only** (git-ignored): they are about other
+students' work. `scripts/opponents.py fetch` downloads the teams listed in a local `sources.json`.
 
 ---
 
@@ -179,7 +179,7 @@ scripts/eval.py       batch evaluation: win rate, margin, timeouts, crashes
 scripts/train.py      parallel Q-learning training, --bake to export trained weights
 scripts/tune.py       hill-climbing of the weights by win rate (head-to-head or --pool; overnight runs)
 scripts/opponents.py  opponent pool: fetch / screen / league
-opponents/            sources.json, custom/ test teams, pool.json, RESULTS.md, FINDINGS.md
+opponents/            custom/ test teams (other teams' data is local only)
 training/             training output (weights.json, logs); worker files are git-ignored
 pacman-contest/       contest framework (git submodule, do not modify)
 ```
@@ -199,7 +199,7 @@ pacman-contest/       contest framework (git submodule, do not modify)
 | Hand weights, tracker, trap fix, no raids, no escape | 30/30 wins, avg margin +23.3 | |
 | Tuned weights (29 changes, `tune.py` head-to-head) | 38W 1T 1L, margin +45.2 | 46W 8T 26L vs hand weights |
 | Time limits now enforced in tests (`-c`) | — | still 0 warnings, 0 crashes |
-| **Current `main`** vs 82-team pool | — | **183W 105T 39L**; loses to other_team, other_team, other_team, other_team, other_team (see `opponents/FINDINGS.md`) |
+| **Current `main`** vs 82-team pool | — | **183W 105T 39L**; loses to the five strongest 2026 teams |
 | **+ route planning + crash safety net** (26 Nov) | 20W 0T 0L, margin +40.0 | gate vs previous: hard +4.0 pts (42% → 48%), held-out +8.5 pts (26% → 48%). Intercept, flex, late-risk, raids, escape tested too: not merged (see FINDINGS) |
 | Pool-tuned weights (5 changes, tuned on the agent without route) | — | **worse** on top of route: hard −8.5, held-out −3.0 → not applied |
 | **+ escape race** (2 Dec) | 20W 0T 0L, margin +22.8 | gate vs previous (15 hard incl. 5 new top teams): hard +6.0 pts, held-out −0.5. Region-cut defence, bank-at-8, other slacks tested: not merged (see FINDINGS) |

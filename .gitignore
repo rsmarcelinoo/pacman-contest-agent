@@ -8,3 +8,13 @@ training/tune/
 opponents/external/
 opponents/custom/__pycache__/
 training/tune_log_clean.txt
+# data about other students' teams: local only
+opponents/sources.json
+opponents/pool.json
+opponents/RESULTS.md
+opponents/FINDINGS.md
+opponents/sets.local.json
+training/tune_log.txt
+training/tune_console.txt
+training/cand.py
+training/cmp_tuned.py
