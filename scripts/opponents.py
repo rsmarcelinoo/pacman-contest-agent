@@ -177,6 +177,13 @@ def compare(args):
     hard = (args.only or hardest(args.hard) + EXTRA_HARD) + (args.extra or [])
     groups = {'hard': list(dict.fromkeys(hard)),   # no duplicates
               'held-out': [] if args.only else HELD_OUT}
+    # teams not screened into pool.json yet (e.g. just added): use the downloaded file
+    for o in groups['hard'] + groups['held-out']:
+        if o not in pool:
+            path = os.path.join(EXT, o + '.py')
+            if not os.path.exists(path):
+                sys.exit(f'unknown opponent {o}: run `opponents.py fetch` first')
+            pool[o] = path
     rng = random.Random(args.seed)
     seeds = [rng.randint(0, 10 ** 6) for _ in range(args.games // 2)]
     jobs = [(g, o, s, red, f) for g, opps in groups.items() for o in opps
