@@ -137,6 +137,29 @@ STALL_TURNS = 20           # attacker moves without eating/banking before the st
 COMMIT_TURNS = 12          # how long the breaker ignores ghosts we cannot see
 RACE_INF = 10 ** 6
 
+# Feint mode (attacker stuck at the border with nothing safe to eat): lure the guards to
+# the opening with the best switch, then sprint to an opening we reach before any ghost.
+FEINT_ENABLED = True
+FEINT_LEAD = 1            # moves ahead of every ghost we need at the opening to strike
+FEINT_CAP = 20             # cap on side distances (unreachable / far openings)
+FEINT_DWELL = 3            # moves to wait at a lure opening before baiting elsewhere
+FEINT_DIP = True           # step one cell in at the lure point when it is clearly safe
+FEINT_DIP_MARGIN = 2       # ...i.e. we would still be this many moves ahead of every ghost
+# Idle attacker helps: while it is a ghost on our side with nothing to carry (and, if
+# HELP_ONLY_BLOCKED, the escape race found no safe food), it hunts an invader within HELP_DIST.
+HELP_DIST = 14
+HELP_ONLY_BLOCKED = False
+
+# Region-cut defence: move so that the invader can safely reach as little as
+# possible (its side, our dots, the capsule) before one of our ghosts gets there.
+CUT_ENABLED = True
+CUT_UNSEEN = True
+CUT_FOOD_W = 2.0
+CUT_CAPSULE_W = 40.0
+CUT_ESCAPE_W = 1000.0
+CUT_DIST_W = 0.5
+
+RACE_CUT_INF = 10 ** 6
 TEAM_STATE = {}
 
 
@@ -431,6 +454,12 @@ class QAgent(CaptureAgent):
             role = 'offense'
             if carrying == 0 and (invaders >= 2 or protect_lead):
                 role = 'defense'
+            elif carrying == 0 and invaders and not me.is_pacman and me.scared_timer == 0 and \
+                    (not HELP_ONLY_BLOCKED or ts.get('blocked', {}).get(self.index)):
+                my_pos = game_state.get_agent_position(self.index)
+                if any(self.dist(my_pos, p) <= HELP_DIST for p in self.invader_positions(game_state)
+                       if p is not None):
+                    role = 'defense'
         else:
             role = 'defense'
             if RAID_ENABLED and invaders == 0 and ts['quiet_turns'] >= RAID_AFTER_QUIET_TURNS \
@@ -510,6 +539,12 @@ class QAgent(CaptureAgent):
             if esc in actions:
                 self.last_state, self.last_action, self.last_role = game_state, esc, role
                 return esc
+
+        if CUT_ENABLED and role == 'defense' and not self.training:
+            cut = self._cut_action(game_state, actions)
+            if cut is not None:
+                self.last_state, self.last_action, self.last_role = game_state, cut, role
+                return cut
 
         best_val, best_actions = float('-inf'), []
         for a in actions:
@@ -775,6 +810,82 @@ class QAgent(CaptureAgent):
             return b
         return min(targets, key=lambda t: self.dist(my_pos, t))
 
+
+    # ------------------------------------------------------------ region-cut defence
+
+    def _cut_region(self, inv, ours):
+        """Cells the invader at `inv` can reach strictly before any of our ghosts
+        (`ours[c]` = our arrival time at c), moving only through such cells."""
+        region = {inv: 0}
+        frontier = deque([inv])
+        while frontier:
+            c = frontier.popleft()
+            d = region[c] + 1
+            for n in self.neighbours[c]:
+                # our ghosts cannot eat it on its own side
+                if n not in region and (self._is_pacman_cell(n) or d < ours.get(n, RACE_CUT_INF)):
+                    region[n] = d
+                    frontier.append(n)
+        return region
+
+    def _cut_action(self, game_state, actions):
+        """Defender move from a one-step look at the invader's safe region, or None."""
+        me = game_state.get_agent_state(self.index)
+        if me.scared_timer > 0 or me.is_pacman:
+            return None
+        target = None
+        for i in self.get_opponents(game_state):
+            st = game_state.get_agent_state(i)
+            if not st.is_pacman:
+                continue
+            pos = st.get_position()
+            if pos is None:
+                if not CUT_UNSEEN:
+                    continue
+                pos = self.tracker.most_likely(i)
+                if pos is None:
+                    continue
+            pos = (int(pos[0]), int(pos[1]))
+            if target is None or pos == self._defense_target(game_state):
+                target = pos
+        if target is None:
+            return None
+        # A teammate that is a ghost on our side also blocks cells (it moves after the invader)
+        mate_dist = None
+        mate = [i for i in self.get_team(game_state) if i != self.index][0]
+        mst = game_state.get_agent_state(mate)
+        if not mst.is_pacman and mst.scared_timer == 0 and mst.get_position() is not None \
+                and self.team_state['roles'].get(mate) == 'defense':
+            mate_dist = self._multi_source_dist([mst.get_position()])
+        food = set(self.get_food_you_are_defending(game_state).as_list())
+        caps = set(self.get_capsules_you_are_defending(game_state))
+        best, best_cost = None, None
+        for a in actions:
+            succ = game_state.generate_successor(self.index, a)
+            st = succ.get_agent_state(self.index)
+            if st.is_pacman:
+                continue
+            m = st.get_position()
+            m = (int(m[0]), int(m[1]))
+            if m == target:
+                return a                      # we eat it now
+            ours = self._multi_source_dist([m])
+            if mate_dist is not None:
+                ours = {c: min(d, mate_dist.get(c, RACE_CUT_INF)) for c, d in ours.items()}
+            # the invader moves next, so it must get to a cell strictly earlier than us
+            region = self._cut_region(target, ours)
+            cost = CUT_DIST_W * ours.get(target, 0)
+            if any(self._is_pacman_cell(c) for c in region):
+                cost += CUT_ESCAPE_W
+            cost += CUT_FOOD_W * sum(1 for c in region if c in food)
+            if any(c in caps for c in region):
+                cost += CUT_CAPSULE_W
+            if a == Directions.STOP:
+                cost += 0.1
+            if best_cost is None or cost < best_cost:
+                best, best_cost = a, cost
+        return best
+
     def _plan_food_target(self, game_state):
         """
         Dijkstra from our position where steps near danger cost extra:
@@ -941,6 +1052,7 @@ class QAgent(CaptureAgent):
         self.race_L = L
         food = self.get_food(game_state).as_list()
         safe = [f for f in food if f in arrive]
+        self.team_state.setdefault('blocked', {})[self.index] = not safe
         if safe:
             fs = set(food)
             def value(f):
@@ -956,12 +1068,90 @@ class QAgent(CaptureAgent):
                 t = min((T.get(n, RACE_INF) for n in ahead), default=0)
                 near_food = min((self.dist(b, f) for f in food), default=0)
                 return min(t, 15) - 0.3 * near_food - 0.1 * self.dist(start, b)
+            fw = self._feint_waypoint(game_state, T, start) if FEINT_ENABLED else None
+            if fw is not None:
+                self.waypoint = fw
+                return
             # sticky: keep the chosen crossing for a while instead of pacing along the border
             wp = self.team_state.setdefault('waypoint', {}).get(self.index)
             if wp is None or wp[1] <= 0:
                 wp = (max(self.home_border, key=room), COMMIT_TURNS)
             self.team_state['waypoint'][self.index] = (wp[0], wp[1] - 1)
             self.waypoint = wp[0]
+
+
+    # ------------------------------------------------------------ feint mode
+
+    def _side_dist(self, src, enemy_side):
+        """BFS from src that never leaves one half of the map (cached per map)."""
+        cache = self.__dict__.setdefault('_side_cache', {})
+        key = (src, enemy_side)
+        if key not in cache:
+            d = {src: 0}
+            q = deque([src])
+            while q:
+                c = q.popleft()
+                for n in self.neighbours[c]:
+                    if n not in d and self._is_pacman_cell(n) == enemy_side:
+                        d[n] = d[c] + 1
+                        q.append(n)
+            cache[key] = d
+        return cache[key]
+
+    def _feint_setup(self):
+        """Openings (our border cell, their cell) and, for each, the best switch:
+        how many moves the guard mirroring us there loses if we run to another opening."""
+        if hasattr(self, '_feint_gain'):
+            return
+        self._openings = [(b, n) for b in self.home_border for n in self.neighbours[b]
+                          if self._is_pacman_cell(n)]
+        self._feint_gain = {}
+        for a, an in self._openings:
+            du = self._side_dist(a, False)
+            dt = self._side_dist(an, True)
+            self._feint_gain[a] = max(
+                (min(dt.get(bn, FEINT_CAP), FEINT_CAP) - min(du.get(b, FEINT_CAP), FEINT_CAP)
+                 for b, bn in self._openings if b != a), default=0)
+
+    def _feint_waypoint(self, game_state, T, start):
+        """Opening to strike through now, else the opening to lure the guards to."""
+        self._feint_setup()
+        if len(self._openings) < 2:
+            return None
+        if self._is_pacman_cell(start):
+            # back from a dip: straight to the lure point
+            lure = self.team_state.get('lure', {}).get(self.index)
+            if lure and lure[0] is not None and self.dist(start, lure[0]) <= 2:
+                return lure[0]
+            return None
+        du = self._side_dist(start, False)
+        strike = [(du[b], b) for b, bn in self._openings
+                  if b in du and T.get(bn, RACE_INF) - (du[b] + 1) >= FEINT_LEAD]
+        lures = self.team_state.setdefault('lure', {})
+        if strike:
+            lures.pop(self.index, None)
+            return min(strike)[1]
+        # Bait sequence: wait FEINT_DWELL moves at a lure opening, then move on to the
+        # next-best one, so the guards get dragged back and forth
+        a, dwell, used = lures.get(self.index) or (None, 0, ())
+        if a is None or (start == a and dwell >= FEINT_DWELL):
+            if a is not None:
+                used = used + (a,)
+            cands = [o for o in self._feint_gain if o not in used and o != a]
+            if not cands:
+                used, cands = (), [o for o in self._feint_gain if o != a] or list(self._feint_gain)
+            a = max(cands, key=lambda o: self._feint_gain[o] - 0.1 * du.get(o, FEINT_CAP))
+            dwell = 0
+        if start == a:
+            dwell += 1
+        lures[self.index] = (a, dwell, used)
+        # Dip: at the lure point, step one cell into their side when we stay well ahead of every ghost
+        if start == a and FEINT_DIP:
+            L = self.race_L or {}
+            dips = [n for n in self.neighbours[a] if self._is_pacman_cell(n) and L.get(n, -1) >= FEINT_DIP_MARGIN]
+            if dips and dwell % 2 == 1:
+                return dips[0]
+        return a
 
     def _race_filter(self, game_state, actions):
         """Keep the moves that respect the escape deadline (or the least bad ones)."""
