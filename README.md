@@ -72,6 +72,7 @@ python scripts/opponents.py league -n 4                       # my_team.py vs al
 | &nbsp;&nbsp;`choose_action` | Safety net: calls `_choose_action`; on any exception plays a random legal move (re-raises if `PACMAN_DEBUG` is set). |
 | &nbsp;&nbsp;`_choose_action` | Plans the attacker's food target, evaluates `Q` for each legal action under a time guard, picks the best. |
 | &nbsp;&nbsp;`_plan_food_target` | Attacker route planning: Dijkstra with extra cost near ghosts (seen or believed) and in dead-end pockets; target = cheapest food minus a cluster bonus. |
+| &nbsp;&nbsp;`_race_plan` / `_race_filter` | Escape race: `T[x]` = earliest a ghost can be on cell x, `L[x]` = latest we can stand on x and still reach home or a capsule first (one backward heap sweep). Attacker only targets food it can reach and escape from, and drops moves with `L < 1`. After 20 moves without progress it ignores unseen ghosts for 12 moves (standoff breaker); with nothing safe it holds a sticky crossing point. |
 | &nbsp;&nbsp;`escape_action` | Adversarial escape search (minimax vs chasing ghosts). **Off** by default (`ESCAPE_ENABLED`). |
 | &nbsp;&nbsp;`offense_features` / `defense_features` | The features (below). |
 | &nbsp;&nbsp;`_reward`, `_learn`, `final` | Q-learning update (training only), save weights at game end. |
@@ -201,6 +202,7 @@ pacman-contest/       contest framework (git submodule, do not modify)
 | **Current `main`** vs 82-team pool | — | **183W 105T 39L**; loses to other_team, other_team, other_team, other_team, other_team (see `opponents/FINDINGS.md`) |
 | **+ route planning + crash safety net** (26 Nov) | 20W 0T 0L, margin +40.0 | gate vs previous: hard +4.0 pts (42% → 48%), held-out +8.5 pts (26% → 48%). Intercept, flex, late-risk, raids, escape tested too: not merged (see FINDINGS) |
 | Pool-tuned weights (5 changes, tuned on the agent without route) | — | **worse** on top of route: hard −8.5, held-out −3.0 → not applied |
+| **+ escape race** (2 Dec) | 20W 0T 0L, margin +22.8 | gate vs previous (15 hard incl. 5 new top teams): hard +6.0 pts, held-out −0.5. Region-cut defence, bank-at-8, other slacks tested: not merged (see FINDINGS) |
 
 ## Branches
 

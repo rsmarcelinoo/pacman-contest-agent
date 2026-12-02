@@ -152,7 +152,8 @@ def compare(args):
     """Paired test of two team files: same opponents, maps and colours. The merge gate."""
     a, b = os.path.abspath(args.team), os.path.abspath(args.other)
     pool = dict(load_pool(include_slow=True))
-    groups = {'hard': args.only or hardest(args.hard), 'held-out': [] if args.only else HELD_OUT}
+    groups = {'hard': (args.only or hardest(args.hard)) + (args.extra or []),
+              'held-out': [] if args.only else HELD_OUT}
     rng = random.Random(args.seed)
     seeds = [rng.randint(0, 10 ** 6) for _ in range(args.games // 2)]
     jobs = [(g, o, s, red, f) for g, opps in groups.items() for o in opps
@@ -202,6 +203,7 @@ def main():
     c.add_argument('-n', '--games', type=int, default=8, help='games per opponent (even)')
     c.add_argument('--hard', type=int, default=10, help='number of hardest opponents')
     c.add_argument('--only', nargs='*', help='use these opponents instead')
+    c.add_argument('--extra', nargs='*', help='add these opponents to the hard group')
     c.add_argument('-j', '--jobs', type=int, default=os.cpu_count())
     c.add_argument('-s', '--seed', type=int, default=7)
     sub.add_parser('list')

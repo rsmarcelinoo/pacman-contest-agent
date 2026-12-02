@@ -128,6 +128,15 @@ DEFAULT_WEIGHTS = {
 
 # One entry per team colour (True = red), so that local games of our team
 # against a copy of itself don't mix up their information.
+# Escape race (attacker safety): only stand where we can still get home (or to a
+# capsule) before any ghost can be there.
+RACE_ENABLED = True
+RACE_UNSEEN_SLACK = 0      # unseen ghosts: assume they are this many moves further than their likely cells
+RACE_BELIEF_MIN = 0.15     # belief cells with at least this share of the top cell are "likely"
+STALL_TURNS = 20           # attacker moves without eating/banking before the standoff breaker kicks in
+COMMIT_TURNS = 12          # how long the breaker ignores ghosts we cannot see
+RACE_INF = 10 ** 6
+
 TEAM_STATE = {}
 
 
@@ -490,6 +499,10 @@ class QAgent(CaptureAgent):
 
         actions = game_state.get_legal_actions(self.index)
         self.food_target = self._plan_food_target(game_state) if role == 'offense' else None
+        self.race_L, self.waypoint, self.force_home = None, None, False
+        if RACE_ENABLED and role == 'offense':
+            self._race_plan(game_state)
+            actions = self._race_filter(game_state, actions)
 
         # Chased by a ghost: the escape search overrides the Q-policy
         if ESCAPE_ENABLED and role == 'offense':
@@ -661,7 +674,10 @@ class QAgent(CaptureAgent):
         if food[int(my_pos[0])][int(my_pos[1])]:
             f['eats_food'] = 1.0
         target = getattr(self, 'food_target', None)
-        if target is not None and target in food_list:
+        waypoint = getattr(self, 'waypoint', None)
+        if waypoint is not None:
+            f['dist_food'] = self.dist(my_pos, waypoint) / self.norm
+        elif target is not None and target in food_list:
             f['dist_food'] = self.dist(my_pos, target) / self.norm
         elif food_list:
             f['dist_food'] = min(self.dist(my_pos, p) for p in food_list) / self.norm
@@ -698,7 +714,8 @@ class QAgent(CaptureAgent):
         # A raiding defender only grabs a little and hurries back
         raid_full = self.role == 'defense' and carrying >= RAID_CARRY_LIMIT
         must_return = carrying > 0 and (
-            food_left <= 2 or self.moves_left(game_state) <= home_d + 5 or raid_full)
+            food_left <= 2 or self.moves_left(game_state) <= home_d + 5 or raid_full
+            or getattr(self, 'force_home', False))
         if must_return:
             f['go_home'] = home_d / self.norm
 
@@ -813,6 +830,153 @@ class QAgent(CaptureAgent):
             cluster = sum(1 for g in food_set if abs(g[0] - f[0]) + abs(g[1] - f[1]) <= 2) - 1
             return dist.get(f, 1e18) - 1.5 * cluster
         return min(food, key=value)
+
+    # ------------------------------------------------------------ escape race
+
+    def _enemy_side_bfs(self, sources):
+        """Moves from the nearest source to every enemy-side cell (a ghost stays a ghost there)."""
+        dist = {}
+        frontier = deque()
+        for s in sources:
+            if s not in dist and self._is_pacman_cell(s):
+                dist[s] = 0
+                frontier.append(s)
+        while frontier:
+            c = frontier.popleft()
+            for n in self.neighbours[c]:
+                if n not in dist and self._is_pacman_cell(n):
+                    dist[n] = dist[c] + 1
+                    frontier.append(n)
+        return dist
+
+    def _ghost_times(self, game_state, relaxed):
+        """T[x]: earliest move after which a ghost that can eat us may stand on x."""
+        T = {}
+        for i in self.get_opponents(game_state):
+            st = game_state.get_agent_state(i)
+            if st.is_pacman:
+                continue
+            pos = st.get_position()
+            if pos is not None:
+                cells, delay = [(int(pos[0]), int(pos[1]))], 0
+            elif relaxed:
+                continue          # standoff breaker: unseen ghosts react only once they see us
+            else:
+                belief = self.tracker.beliefs[i]
+                top = max(belief.values()) if belief else 0
+                if top <= 0:
+                    continue
+                cells = [c for c, p in belief.items() if p >= RACE_BELIEF_MIN * top]
+                delay = RACE_UNSEEN_SLACK
+            harmless = st.scared_timer
+            for c, d in self._enemy_side_bfs(cells).items():
+                t = max(d + delay, harmless)
+                if t < T.get(c, RACE_INF):
+                    T[c] = t
+        return T
+
+    def _escape_deadline(self, game_state, T):
+        """L[x]: latest move we may stand on x and still reach home or a capsule ahead of
+        every ghost. One max-heap sweep backwards from the exits."""
+        import heapq
+        caps = set(self.get_capsules(game_state))
+        L, heap = {}, []
+        for c in self.cells:
+            if not self._is_pacman_cell(c):
+                L[c] = RACE_INF
+            elif c in caps:
+                L[c] = T.get(c, RACE_INF) - 1
+            else:
+                continue
+            heap.append((-L[c], c))
+        heapq.heapify(heap)
+        while heap:
+            neg, c = heapq.heappop(heap)
+            if -neg < L[c]:
+                continue
+            for n in self.neighbours[c]:
+                if not self._is_pacman_cell(n):
+                    continue
+                cand = min(T.get(n, RACE_INF) - 1, -neg - 1)
+                if cand > L.get(n, -RACE_INF):
+                    L[n] = cand
+                    heapq.heappush(heap, (-cand, n))
+        return L
+
+    def _safe_reach(self, start, L):
+        """Earliest arrival at every cell we can reach without breaking the escape deadline."""
+        arrive = {start: 0}
+        frontier = deque([start])
+        while frontier:
+            c = frontier.popleft()
+            t = arrive[c] + 1
+            for n in self.neighbours[c]:
+                if n not in arrive and t <= L.get(n, -RACE_INF):
+                    arrive[n] = t
+                    frontier.append(n)
+        return arrive
+
+    def _race_plan(self, game_state):
+        """Sets self.race_L (move filter), self.food_target / self.waypoint / self.force_home."""
+        me = game_state.get_agent_state(self.index)
+        start = game_state.get_agent_position(self.index)
+        start = (int(start[0]), int(start[1]))
+        # progress = carrying more or having banked more since our last move
+        rec = self.team_state.setdefault('progress', {}).get(self.index)
+        stall = 0
+        if rec is not None:
+            carry0, ret0, stall = rec
+            if me.num_carrying > carry0 or me.num_returned > ret0:
+                stall = 0
+            else:
+                stall += 1
+                if stall >= STALL_TURNS + COMMIT_TURNS:
+                    stall = 0
+        self.team_state['progress'][self.index] = (me.num_carrying, me.num_returned, stall)
+        relaxed = stall >= STALL_TURNS
+
+        T = self._ghost_times(game_state, relaxed)
+        L = self._escape_deadline(game_state, T)
+        arrive = self._safe_reach(start, L)
+        self.race_L = L
+        food = self.get_food(game_state).as_list()
+        safe = [f for f in food if f in arrive]
+        if safe:
+            fs = set(food)
+            def value(f):
+                cluster = sum(1 for g in fs if abs(g[0] - f[0]) + abs(g[1] - f[1]) <= 2) - 1
+                return arrive[f] - 1.5 * cluster
+            self.food_target = min(safe, key=value)
+        elif me.num_carrying > 0:
+            self.force_home = True
+        else:
+            # nothing safe to eat: wait at the crossing with the most room in front of it
+            def room(b):
+                ahead = [n for n in self.neighbours[b] if self._is_pacman_cell(n)]
+                t = min((T.get(n, RACE_INF) for n in ahead), default=0)
+                near_food = min((self.dist(b, f) for f in food), default=0)
+                return min(t, 15) - 0.3 * near_food - 0.1 * self.dist(start, b)
+            # sticky: keep the chosen crossing for a while instead of pacing along the border
+            wp = self.team_state.setdefault('waypoint', {}).get(self.index)
+            if wp is None or wp[1] <= 0:
+                wp = (max(self.home_border, key=room), COMMIT_TURNS)
+            self.team_state['waypoint'][self.index] = (wp[0], wp[1] - 1)
+            self.waypoint = wp[0]
+
+    def _race_filter(self, game_state, actions):
+        """Keep the moves that respect the escape deadline (or the least bad ones)."""
+        L = getattr(self, 'race_L', None)
+        if not L:
+            return actions
+        x, y = game_state.get_agent_position(self.index)
+        def nxt(a):
+            dx, dy = Actions.direction_to_vector(a)
+            return int(x + dx), int(y + dy)
+        ok = [a for a in actions if L.get(nxt(a), -RACE_INF) >= 1]
+        if ok:
+            return ok
+        best = max(L.get(nxt(a), -RACE_INF) for a in actions)
+        return [a for a in actions if L.get(nxt(a), -RACE_INF) == best]
 
     def _patrol_target(self, game_state):
         """
