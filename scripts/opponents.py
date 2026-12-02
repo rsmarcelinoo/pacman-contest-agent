@@ -38,6 +38,18 @@ RESULTS = os.path.join(OPP, 'RESULTS.md')
 SLOW = 240   # seconds per game; slower teams are kept out of the tuning pool
 # never used by tune.py --pool, only by `compare`: an honest check that tuning did not overfit the pool
 HELD_OUT = ['other_team', 'other_team', 'other_team', 'other_team', 'other_team']
+# strong teams that joined after the last league: always part of the hard group in `compare`
+EXTRA_HARD = ['other_team', 'other_team', 'other_team', 'other_team', 'other_team', 'other_team']
+
+
+STUB = """# loader stub written by opponents.py fetch: the real team is in external/{name}/
+import importlib.util, os
+_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), '{name}', 'my_team.py')
+_s = importlib.util.spec_from_file_location('{name}_team', _p)
+_m = importlib.util.module_from_spec(_s)
+_s.loader.exec_module(_m)
+create_team = _m.create_team
+"""
 
 
 def custom_teams():
@@ -79,6 +91,16 @@ def fetch(_args):
         url = f"https://raw.githubusercontent.com/{s['repo']}/{s['commit']}/{s['path']}"
         try:
             data = urllib.request.urlopen(url, timeout=30).read()
+            if s.get('files'):
+                # team that reads files next to itself (e.g. weights.json): own folder + loader stub
+                sub = os.path.join(EXT, s['name'])
+                os.makedirs(sub, exist_ok=True)
+                for f in s['files']:
+                    furl = f"https://raw.githubusercontent.com/{s['repo']}/{s['commit']}/{f}"
+                    open(os.path.join(sub, os.path.basename(f)), 'wb').write(
+                        urllib.request.urlopen(furl, timeout=30).read())
+                open(os.path.join(sub, 'my_team.py'), 'wb').write(data)
+                data = STUB.format(name=s['name']).encode()
             open(dst, 'wb').write(data)
             ok += 1
         except Exception as e:   # repo deleted / made private
@@ -152,7 +174,8 @@ def compare(args):
     """Paired test of two team files: same opponents, maps and colours. The merge gate."""
     a, b = os.path.abspath(args.team), os.path.abspath(args.other)
     pool = dict(load_pool(include_slow=True))
-    groups = {'hard': (args.only or hardest(args.hard)) + (args.extra or []),
+    hard = (args.only or hardest(args.hard) + EXTRA_HARD) + (args.extra or [])
+    groups = {'hard': list(dict.fromkeys(hard)),   # no duplicates
               'held-out': [] if args.only else HELD_OUT}
     rng = random.Random(args.seed)
     seeds = [rng.randint(0, 10 ** 6) for _ in range(args.games // 2)]
