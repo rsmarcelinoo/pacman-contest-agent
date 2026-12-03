@@ -211,6 +211,7 @@ pacman-contest/       contest framework (git submodule, do not modify)
 | **+ feint, helper defender, region-cut defence** (2 Dec) | 20W 0T 0L, margin +17.2 | gate vs previous: hard +3.0 pts, held-out +4.5. Duo attack and helper-without-feint tested: not merged |
 | **+ scared raid** (2 Dec) | 20W 0T 0L, margin +21.2 | gate vs previous: hard +5.0 pts; held-out −1.0, re-run with 16 games/team: +5.0 |
 | **+ pool-tuned weights** (4 changes, overnight 2–3 Dec) | 20W 0T 0L, margin +32.8 | gate vs previous (20 hard teams incl. this year's tournament top 10): hard +6.0 pts, held-out +4.0. Earlier lead protection (200/350 moves) and race modes tested: not merged |
+| **Final (`74a1eff`) vs 112-team pool** (3 Dec) | — | **261W 147T 36L** (59% wins, 8% losses; was 183W 105T 39L vs 82 teams on 21 Nov), 0 warnings, 0 crashes in 444 games with contest time limits |
 
 ## Branches
 
