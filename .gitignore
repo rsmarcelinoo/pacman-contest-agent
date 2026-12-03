@@ -18,3 +18,4 @@ training/tune_log.txt
 training/tune_console.txt
 training/cand.py
 training/cmp_tuned.py
+training/tune_console2.txt
